@@ -1,0 +1,14 @@
+# secrets and local state
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.DS_Store
+
+# local telemetry and run output (contain prompts, answers and data)
+.omni/
+traces/
+evals/reports/
