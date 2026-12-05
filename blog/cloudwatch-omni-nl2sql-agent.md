@@ -2,6 +2,8 @@
 
 *How I wired a Claude-powered supply-chain SQL agent, running outside AWS, into CloudWatch Omni for traces, sessions and evaluation scores, and what I learned doing it.*
 
+**Code:** [github.com/lalit2001/cloudwatch-omni-nl2sql-agent](https://github.com/lalit2001/cloudwatch-omni-nl2sql-agent)
+
 ---
 
 ## Why this experiment
@@ -522,7 +524,10 @@ This list also exposed a mistake. Rows that start with "You grade a data analyst
 
 ## Try it yourself
 
+All the code is on GitHub: **[github.com/lalit2001/cloudwatch-omni-nl2sql-agent](https://github.com/lalit2001/cloudwatch-omni-nl2sql-agent)**
+
 ```bash
+git clone https://github.com/lalit2001/cloudwatch-omni-nl2sql-agent.git && cd cloudwatch-omni-nl2sql-agent
 uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -r requirements.txt
 cp .env.example .env            # LLM key + endpoint, DATABASE_URL, AWS keys + region
 ./aws/setup.sh                  # Transaction Search, log groups, eval role, online eval

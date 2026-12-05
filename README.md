@@ -8,7 +8,7 @@ A Claude-powered supply-chain SQL agent that runs **outside AWS** (Claude on Azu
 * **Chat UI:** a static page served by FastAPI, with a run inspector showing the trace ID, SQL, tool calls and rows.
 * **LangChain variant:** the same agent on LangChain 1.x with a harness that sets up sessions and tracing.
 
-Full walkthrough: [`blog/cloudwatch-omni-nl2sql-agent.md`](blog/cloudwatch-omni-nl2sql-agent.md) · Architecture and configuration reference: [`docs/index.html`](docs/index.html)
+Repository: https://github.com/lalit2001/cloudwatch-omni-nl2sql-agent · Full walkthrough: [`blog/cloudwatch-omni-nl2sql-agent.md`](blog/cloudwatch-omni-nl2sql-agent.md) · Architecture and configuration reference: [`docs/index.html`](docs/index.html)
 
 ![Trace in CloudWatch Omni](blog/images/05-omni-trace-timeline.jpg)
 
