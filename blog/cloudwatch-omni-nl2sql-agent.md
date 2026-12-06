@@ -507,7 +507,41 @@ Scroll down for the trace list. Each row shows the question, the start of the an
 
 ![Trace list for the agent, with the eval judge's own LLM calls visible among the agent's traces](images/04-omni-trace-list.jpg)
 
-This list also exposed a mistake. Rows that start with "You grade a data analyst…" aren't user questions. They are the **LLM judge** from my eval runner. The judge used the same Anthropic client inside the same process, so the instrumentor traced its calls under the agent's `service.name`. Those calls inflate the agent's trace count, token totals and average latency. The fix is to run the judge with tracing suppressed, or from a separate process with its own service name.
+This list also exposed a mistake. Rows that start with "You grade a data analyst…" aren't user questions. They are the **LLM judge** from my eval runner. The judge used the same Anthropic client inside the same process, so the instrumentor traced its calls under the agent's `service.name`. Those calls inflate the agent's trace count, token totals and average latency.
+
+### The fix: give the judge its own identity
+
+There were two options. I could filter the judge's spans out wherever the agent's numbers are shown, or keep them from mixing with the agent's telemetry in the first place. Filtering means every dashboard, metric and online evaluation has to remember the exclusion, and one eventually won't. So the judge now runs as **its own process with its own `service.name`**:
+
+```text
+./run.sh eval
+ ├─ agent runs            service.name = supplychain-sql-agent        (agent traces only)
+ └─ ./run.sh judge …      service.name = supplychain-sql-eval-judge   (judge traces only)
+        └─ AnswerFaithfulness score → attached to the agent's traceId + session.id
+```
+
+The eval runner collects the answers, writes them to a jobs file, and starts the judge through `run.sh`, which swaps the service name before ADOT starts:
+
+```bash
+# .env
+JUDGE_AGENT_NAME=supplychain-sql-eval-judge
+
+# run.sh
+judge) export AGENT_NAME="$JUDGE_AGENT_NAME"; load_env ;;   # derived OTEL_RESOURCE_ATTRIBUTES follow
+```
+
+The judge wraps each grading call in its own AGENT span and records which trace it scored:
+
+```python
+with tracer.start_as_current_span(AGENT_NAME) as span:          # AGENT_NAME = the judge's name here
+    span.set_attribute("openinference.span.kind", "AGENT")
+    span.set_attribute("eval.target.trace_id", job["trace_id"])  # the agent trace being graded
+    ...
+    pub.publish(service=job["service"], trace_id=job["trace_id"], session_id=job["session_id"],
+                name="AnswerFaithfulness", score=score, explanation=reason, eval_type="llm_judge")
+```
+
+The score is published against the **agent's** service, trace and session, so it still shows on the agent's trace in Omni. The judge's model calls appear only under `supplychain-sql-eval-judge`, as a separate agent in Omni, where its cost, latency and drift are still visible.
 
 ---
 
@@ -519,7 +553,7 @@ This list also exposed a mistake. Rows that start with "You grade a data analyst
 4. **Set `session.id` on your own spans.** Context propagation only reaches spans created by instrumentors.
 5. **Score result sets, not SQL strings.** Then read the trace before believing a failing score.
 6. **Mind the cost dials.** 100% indexing and 100% online sampling are fine for testing. Lower both for production.
-7. **Keep evaluation traffic out of the agent's telemetry.** An LLM judge running in the same process is traced as the agent unless you separate it.
+7. **Keep evaluation traffic out of the agent's telemetry.** An LLM judge running in the same process is traced as the agent. Give it its own process and `service.name` rather than filtering it out later.
 8. **Use IAM roles, not root keys.** The exporter needs `AWSXrayWriteOnlyAccess`. The eval writer needs `logs:PutLogEvents` on one log group.
 
 ## Try it yourself

@@ -671,6 +671,9 @@ footer{margin-top:56px;padding-top:18px;border-top:1px solid var(--line);font-si
     </tbody>
   </table></div>
 
+  <h3>The judge runs as its own agent</h3>
+  <p>AnswerFaithfulness is scored by an LLM judge. It runs in a separate process, started by the eval runner through <code>./run.sh judge</code>, with <code>service.name=supplychain-sql-eval-judge</code> taken from <code>JUDGE_AGENT_NAME</code> in <code>.env</code>. Its model calls never appear as the SQL agent's traces, tokens or latency. Each score is still published against the agent's <code>traceId</code> and <code>session.id</code>, so it shows on the agent's trace. In Omni the judge is listed as a separate agent, and each judge trace carries <code>eval.target.trace_id</code> pointing to the trace it graded.</p>
+
   <h3>Online evaluation (AgentCore)</h3>
   <p>The config <code>supplychain_sql_agent_online</code> reads the trace log group, filters on <code>service.name</code>, samples 100% of traces and runs four built-in evaluators: <code>Builtin.Correctness</code>, <code>Builtin.Helpfulness</code>, <code>Builtin.GoalSuccessRate</code> and <code>Builtin.ToolSelectionAccuracy</code>. Results would land in <code>/aws/bedrock-agentcore/evaluations/*</code> and in the Omni Evaluation dashboard. See <a href="#issues">Known issues</a> for why it is not running in the Omni account.</p>
 </section>
@@ -1005,7 +1008,9 @@ LC_AGENT_NAME=my-agent ./run.sh lc "…"          <span class="c"># report under
       <tr><td><code>app/static/index.html</code></td><td>Static chat page with the run inspector. No build step.</td></tr>
       <tr><td><code>app/cli.py</code></td><td>Ask one question from the terminal</td></tr>
       <tr><td><code>evals/golden.jsonl</code></td><td>13 test cases with reference SQL</td></tr>
-      <tr><td><code>evals/run_eval.py</code></td><td>Runs cases, scores them, publishes results</td></tr>
+      <tr><td><code>evals/run_eval.py</code></td><td>Runs cases, applies the rule-based scorers, starts the judge</td></tr>
+      <tr><td><code>evals/judge.py</code></td><td>LLM judge, run as its own process and agent</td></tr>
+      <tr><td><code>evals/publisher.py</code></td><td>Writes <code>gen_ai.evaluation.result</code> events to CloudWatch and the local file</td></tr>
       <tr><td><code>aws/setup.sh</code></td><td>Transaction Search, log groups, IAM role, then calls online_eval.py</td></tr>
       <tr><td><code>aws/online_eval.py</code></td><td>Creates, shows, disables or deletes the AgentCore online evaluation</td></tr>
       <tr><td><code>aws/export_traces.py</code></td><td>Downloads agent traces from CloudWatch to <code>traces/</code></td></tr>
@@ -1020,6 +1025,7 @@ LC_AGENT_NAME=my-agent ./run.sh lc "…"          <span class="c"># report under
   <h2>Known issues</h2>
   <div class="note bad"><strong>Online evaluation is refused.</strong> Creating the AgentCore online evaluation in the Omni account returns "Access denied due to account security restrictions. Contact AWS Support". The account has to be cleared by AWS Support before AgentCore evaluators or Omni's built-in evaluators can run. Our custom evaluation results are unaffected.</div>
   <div class="note bad"><strong>Root access keys.</strong> The Omni account keys in .env belong to the root user. Replace them with an IAM user limited to CloudWatch Logs, X-Ray and AgentCore.</div>
+  <div class="note"><strong>Judge traffic, fixed.</strong> Earlier runs traced the LLM judge as the SQL agent, which inflated its trace count, tokens and latency in Omni. The judge now runs as <code>supplychain-sql-eval-judge</code>. Traces recorded before the fix still show judge rows under the agent.</div>
   <div class="note"><strong>One scorer miss.</strong> On <code>vendors_below_otif</code> the answer was correct, but ExecutionAccuracy compares only the result of the agent's last query. Here that was an exploratory query, not the one the answer used.</div>
   <div class="note"><strong>Trace delay.</strong> Spans reach CloudWatch Logs within seconds. Trace search and Omni can take a few minutes to index them, and up to 10 minutes after Transaction Search is first turned on.</div>
   <div class="note"><strong>Cost.</strong> With 100% indexing and 100% online sampling, every trace is indexed and every trace would be judged. Lower both outside testing, and disable the online evaluation with <code>.venv/bin/python aws/online_eval.py --disable</code>.</div>

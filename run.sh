@@ -1,34 +1,25 @@
 #!/usr/bin/env bash
-# Run any entry point under ADOT so traces go to CloudWatch (Omni reads them from there).
+# Starts an entry point under ADOT. Every setting comes from .env.
 #   ./run.sh cli "Which depots lost the most sales to stockouts?"
-#   ./run.sh server                 # HTTP on :8080  (POST /invocations)
-#   ./run.sh eval [--ids ...]       # golden-dataset evaluation
-#   TRACES=console ./run.sh cli "..."   # print spans locally instead of exporting
+#   ./run.sh server                      # chat UI on http://localhost:8080
+#   ./run.sh eval [--no-cloud] [--ids …] # golden-dataset evaluation
+#   ./run.sh lc ["question"]             # LangChain example
+#   ./run.sh judge <jobs> <scores>       # LLM judge, own service.name (eval starts it)
+#   OTEL_TRACES_EXPORTER=console ./run.sh cli "…"   # print spans instead of exporting
 set -euo pipefail
 cd "$(dirname "$0")"
-set -a; source .env; set +a
-for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do [ -z "${!v:-}" ] && unset $v; done  # unset-empty
+[ -f .env ] || { echo "Missing .env. Copy .env.example to .env and fill it in."; exit 1; }
 
-# The LangChain example reports as its own agent and uses only the OpenInference LangChain instrumentor.
-if [ "${1:-}" = lc ]; then
-  AGENT_NAME="${LC_AGENT_NAME:-supplychain-langchain-agent}"
-  export OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="${OTEL_PYTHON_DISABLED_INSTRUMENTATIONS:-asyncpg,sqlalchemy,botocore,boto3sqs,urllib3,requests,anthropic,aws_langchain}"
-fi
-export AGENT_NAME
-export AGENT_OBSERVABILITY_ENABLED=true
-export ANTHROPIC_OPEN_TELEMETRY="${ANTHROPIC_OPEN_TELEMETRY:-false}"   # SDK built-in spans would duplicate the OpenInference LLM spans
-export AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true      # keep prompts/outputs on spans (evaluators need them)
-export OTEL_PYTHON_DISTRO=aws_distro
-export OTEL_PYTHON_CONFIGURATOR=aws_configurator
-export OTEL_RESOURCE_ATTRIBUTES="service.name=${AGENT_NAME},deployment.environment.name=${AGENT_ENV},aws.log.group.names=${TRACE_LOG_GROUP}"
-export OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-aws-log-group=${TRACE_LOG_GROUP},x-aws-log-stream=spans"
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_TRACES_EXPORTER="${TRACES:-otlp}"
-export OTEL_LOGS_EXPORTER=none
-export OTEL_METRICS_EXPORTER=none
-export AWS_REGION AWS_DEFAULT_REGION="${AWS_REGION}"
-# only trace our agent + LLM + HTTP server; skip noisy DB driver spans
-export OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="${OTEL_PYTHON_DISABLED_INSTRUMENTATIONS:-asyncpg,sqlalchemy,botocore,boto3sqs,urllib3,requests}"
+load_env() { set -a; source .env; set +a; }
+load_env
+# The LangChain example and the eval judge report under their own service.name:
+# override, then reload so the derived OpenTelemetry values follow.
+case "${1:-}" in
+  lc)    export AGENT_NAME="$LC_AGENT_NAME" OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="$LC_DISABLED_INSTRUMENTATIONS"; load_env ;;
+  judge) export AGENT_NAME="$JUDGE_AGENT_NAME"; load_env ;;
+esac
+# Empty AWS keys must not hide ~/.aws/credentials.
+for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do [ -z "${!v:-}" ] && unset "$v"; done
 
 PY=.venv/bin/opentelemetry-instrument
 case "${1:-}" in
@@ -36,5 +27,6 @@ case "${1:-}" in
   server) exec $PY .venv/bin/uvicorn app.server:app --host 0.0.0.0 --port 8080 ;;
   eval)   shift; exec $PY .venv/bin/python -m evals.run_eval "$@" ;;
   lc)     shift; exec $PY .venv/bin/python -m examples.langchain.harness "$@" ;;
+  judge)  shift; exec $PY .venv/bin/python -m evals.judge "$@" ;;   # started by eval
   *) echo "usage: $0 {cli \"question\"|server|eval [--no-cloud] [--ids ...]|lc [\"question\"]}"; exit 1 ;;
 esac

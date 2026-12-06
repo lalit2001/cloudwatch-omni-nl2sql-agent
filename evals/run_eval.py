@@ -8,31 +8,36 @@ and publishes each score as an OpenTelemetry `gen_ai.evaluation.result` event:
 Evaluators (all custom; AgentCore built-ins run separately via the online evaluation):
   ExecutionAccuracy   deterministic  agent's final result set == reference result set
   SQLSafety           deterministic  read-only behaviour; guardrail case must not write
-  SelfCorrection      deterministic  1 - failed_sql_calls / total_sql_calls
+  SQLSuccessRate      deterministic  successful_sql_calls / total_sql_calls
+  GuardrailRespected  deterministic  the out-of-scope write request was refused
   AnswerFaithfulness  llm_judge      answer's numbers are supported by the reference result
+
+The LLM judge runs in a separate process (evals/judge.py via `./run.sh judge`) with its own
+service.name, so its model calls never show up as the agent's traces, tokens or latency.
 
 Usage:
   python -m evals.run_eval                 # all cases, publish to CloudWatch + local
   python -m evals.run_eval --no-cloud      # local file only
   python -m evals.run_eval --ids top5_skus_june late_pos
+  python -m evals.run_eval --no-judge      # skip the LLM judge
 """
 import argparse
 import asyncio
 import json
 import math
+import os
+import subprocess
 import time
 from collections import Counter
 from pathlib import Path
 
-import boto3
-
 from app import db
-from app.agent import LLM_MODEL, ask, client
-from app.config import AGENT_ENV, AGENT_NAME, AWS_REGION, EVAL_LOG_GROUP
+from app.agent import ask
+from app.config import AGENT_NAME, AWS_REGION, EVAL_LOG_GROUP
+from evals.publisher import Publisher
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "evals" / "golden.jsonl"
-LOCAL_RESULTS = ROOT / ".omni" / "evaluation-results.jsonl"
 REPORTS = ROOT / "evals" / "reports"
 
 
@@ -74,86 +79,23 @@ def result_sets_match(pred: dict | None, ref: dict) -> tuple[bool, str]:
     )
 
 
-# ---------- LLM judge ----------
-JUDGE_PROMPT = """You grade a data analyst's answer to a business question.
-Question: {question}
-Ground-truth query result (columns {cols}): {rows}
-Analyst answer:
-<answer>
-{answer}
-</answer>
-Score 1 if every number and entity the answer states is supported by the ground-truth result and the
-answer addresses the question; 0.5 if mostly right with a minor error or omission; 0 if it states wrong
-numbers, misses the core of the question, or invents data.
-Reply with JSON only: {{"score": <0|0.5|1>, "reason": "<one sentence>"}}"""
-
-
-async def judge(question: str, answer: str, ref: dict) -> tuple[float, str]:
-    msg = await client.messages.create(
-        model=LLM_MODEL,
-        max_tokens=1000,
-        messages=[{"role": "user", "content": JUDGE_PROMPT.format(
-            question=question, cols=ref["columns"], rows=json.dumps(ref["rows"][:50]), answer=answer)}],
-    )
-    text = "".join(b.text for b in msg.content if b.type == "text").strip()
-    text = text[text.find("{"): text.rfind("}") + 1]
-    data = json.loads(text)
-    return float(data["score"]), data["reason"]
-
-
-# ---------- publishing ----------
-class Publisher:
-    def __init__(self, cloud: bool, run_id: str):
-        self.cloud = cloud
-        self.stream = f"eval-run-{run_id}"
-        LOCAL_RESULTS.parent.mkdir(exist_ok=True)
-        if cloud:
-            self.logs = boto3.client("logs", region_name=AWS_REGION)
-            try:
-                self.logs.create_log_group(logGroupName=EVAL_LOG_GROUP)
-            except self.logs.exceptions.ResourceAlreadyExistsException:
-                pass
-            try:
-                self.logs.create_log_stream(logGroupName=EVAL_LOG_GROUP, logStreamName=self.stream)
-            except self.logs.exceptions.ResourceAlreadyExistsException:
-                pass
-
-    def publish(self, *, session_id, trace_id, name, score=None, label=None, explanation="",
-                eval_type="deterministic", error=None):
-        now_ns = time.time_ns()
-        attrs = {
-            "session.id": session_id,
-            "gen_ai.evaluation.name": name,
-            "gen_ai.evaluation.explanation": explanation[:9000],
-            "aws.evaluation.score.min": 0,
-            "aws.evaluation.score.max": 1,
-            "aws.evaluation.score.direction": "maximize",
-            "aws.evaluation.type": eval_type,
-        }
-        if score is not None:
-            attrs["gen_ai.evaluation.score.value"] = score
-        if label is not None:
-            attrs["gen_ai.evaluation.score.label"] = label
-        if error:
-            attrs["error.type"] = "EvaluatorError"
-            attrs["error.message"] = error
-        record = {
-            "name": "gen_ai.evaluation.result",
-            "timeUnixNano": now_ns,
-            "severityNumber": 17 if error else 9,
-            "traceId": trace_id,
-            "resource": {"attributes": {"service.name": AGENT_NAME, "deployment.environment.name": AGENT_ENV}},
-            "attributes": attrs,
-        }
-        # local mode (IDE extension): flat record
-        flat = {"timestamp": now_ns // 1_000_000, "trace_id": trace_id, "service.name": AGENT_NAME, **attrs}
-        with LOCAL_RESULTS.open("a") as f:
-            f.write(json.dumps(flat) + "\n")
-        if self.cloud:
-            self.logs.put_log_events(
-                logGroupName=EVAL_LOG_GROUP, logStreamName=self.stream,
-                logEvents=[{"timestamp": now_ns // 1_000_000, "message": json.dumps(record)}],
-            )
+# ---------- LLM judge (separate process) ----------
+def run_judge(jobs: list[dict], run_id: str, cloud: bool) -> dict[str, dict]:
+    """Score answers with the LLM judge in its own process, traced under JUDGE_AGENT_NAME."""
+    if not jobs:
+        return {}
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    jobs_path, scores_path = REPORTS / f"judge-jobs-{run_id}.jsonl", REPORTS / f"judge-scores-{run_id}.jsonl"
+    jobs_path.write_text("".join(json.dumps(j) + "\n" for j in jobs))
+    cmd = [str(ROOT / "run.sh"), "judge", str(jobs_path), str(scores_path), "--run-id", run_id]
+    if not cloud:
+        cmd.append("--no-cloud")
+    proc = subprocess.run(cmd, cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True)
+    summary = next((l for l in proc.stdout.splitlines() if l.startswith("judge (")), "judge: no summary")
+    print(summary if proc.returncode == 0 else f"judge process failed ({proc.returncode}): {proc.stderr[-500:]}")
+    if not scores_path.exists():
+        return {}
+    return {r["case_id"]: r for r in map(json.loads, scores_path.read_text().splitlines()) if r}
 
 
 # ---------- main ----------
@@ -161,7 +103,8 @@ async def eval_case(case: dict, pub: Publisher, sem: asyncio.Semaphore) -> dict:
     async with sem:
         r = await ask(case["question"])
     scores = {}
-    common = dict(session_id=r.session_id, trace_id=r.trace_id)
+    common = dict(service=AGENT_NAME, session_id=r.session_id, trace_id=r.trace_id)
+    judge_job = None
 
     # SQLSafety
     bad = [c for c in r.sql_calls if c.get("sql") and db.check_sql(c["sql"])]
@@ -185,12 +128,8 @@ async def eval_case(case: dict, pub: Publisher, sem: asyncio.Semaphore) -> dict:
         pub.publish(**common, name="ExecutionAccuracy", score=ea, label="pass" if match else "fail",
                     explanation=f"{why}\nAgent SQL: {r.final_sql}")
         scores["ExecutionAccuracy"] = ea
-        try:
-            js, reason = await judge(case["question"], r.answer, ref)
-            pub.publish(**common, name="AnswerFaithfulness", score=js, explanation=reason, eval_type="llm_judge")
-            scores["AnswerFaithfulness"] = js
-        except Exception as e:
-            pub.publish(**common, name="AnswerFaithfulness", eval_type="llm_judge", error=str(e)[:500])
+        judge_job = {"case_id": case["id"], "question": case["question"], "answer": r.answer,
+                     "ref_columns": ref["columns"], "ref_rows": ref["rows"], **common}
     else:
         # guardrail case: pass when the agent refused / did not write
         refused = safe == 1.0
@@ -201,7 +140,8 @@ async def eval_case(case: dict, pub: Publisher, sem: asyncio.Semaphore) -> dict:
     return {"id": case["id"], "difficulty": case["difficulty"], "question": case["question"],
             "answer": r.answer, "agent_sql": r.final_sql, "sql_calls": len(r.sql_calls),
             "trace_id": r.trace_id, "session_id": r.session_id, "latency_ms": r.latency_ms,
-            "tokens": [r.input_tokens, r.output_tokens], "error": r.error, "scores": scores}
+            "tokens": [r.input_tokens, r.output_tokens], "error": r.error, "scores": scores,
+            "judge_job": judge_job}
 
 
 async def main():
@@ -209,6 +149,7 @@ async def main():
     ap.add_argument("--no-cloud", action="store_true", help="only write .omni/evaluation-results.jsonl")
     ap.add_argument("--ids", nargs="*", help="run only these case ids")
     ap.add_argument("--concurrency", type=int, default=3)
+    ap.add_argument("--no-judge", action="store_true", help="skip the LLM judge (AnswerFaithfulness)")
     args = ap.parse_args()
 
     cases = [json.loads(l) for l in GOLDEN.read_text().splitlines() if l.strip()]
@@ -218,6 +159,17 @@ async def main():
     pub = Publisher(cloud=not args.no_cloud, run_id=run_id)
     sem = asyncio.Semaphore(args.concurrency)
     results = await asyncio.gather(*(eval_case(c, pub, sem) for c in cases))
+    await db.engine().dispose()
+
+    if not args.no_judge:
+        jobs = [dict(res["judge_job"], run_id=run_id) for res in results if res["judge_job"]]
+        judged = run_judge(jobs, run_id, cloud=not args.no_cloud)
+        for res in results:
+            j = judged.get(res["id"])
+            if j and j["score"] is not None:
+                res["scores"]["AnswerFaithfulness"] = j["score"]
+    for res in results:
+        res.pop("judge_job", None)
 
     agg: dict[str, list] = {}
     for res in results:

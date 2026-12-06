@@ -4,7 +4,7 @@ A Claude-powered supply-chain SQL agent that runs **outside AWS** (Claude on Azu
 
 * **Agent:** a tool-use loop with `describe_table` and `run_sql`. Read-only transactions, 15 s timeout, 200-row cap.
 * **Tracing:** AWS Distro for OpenTelemetry (ADOT) + OpenInference. AGENT, LLM and TOOL spans are exported to CloudWatch Logs with Transaction Search, and Omni reads them.
-* **Evaluation:** a golden dataset with reference SQL, scored by rule-based and LLM-judge evaluators. Results are written as `gen_ai.evaluation.result` events, so Omni shows them on each trace.
+* **Evaluation:** a golden dataset with reference SQL, scored by rule-based and LLM-judge evaluators. Results are written as `gen_ai.evaluation.result` events, so Omni shows them on each trace. The LLM judge runs as its own process and `service.name`, so it never counts as agent traffic.
 * **Chat UI:** a static page served by FastAPI, with a run inspector showing the trace ID, SQL, tool calls and rows.
 * **LangChain variant:** the same agent on LangChain 1.x with a harness that sets up sessions and tracing.
 
@@ -39,7 +39,7 @@ TRACES=console ./run.sh cli "…"         # print spans locally, send nothing to
 | Path | Purpose |
 |---|---|
 | `app/` | Agent loop, read-only DB layer, tracing hook, FastAPI server and chat UI |
-| `evals/` | Golden dataset and the evaluation runner |
+| `evals/` | Golden dataset, evaluation runner, and the LLM judge (its own process and agent) |
 | `examples/langchain/` | LangChain agent and harness |
 | `aws/` | AWS setup, online evaluation config, trace export |
 | `run.sh` | Starts any entry point under ADOT with the OpenTelemetry settings Omni needs |
